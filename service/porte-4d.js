@@ -61,7 +61,9 @@ module.exports = function (ctx) {
     var fini = false;
     function rend(o) { if (fini) return; fini = true; cb(o); }
     try {
-      var rq = Http.get({ host: '127.0.0.1', port: 8880, path: chemin }, function (rp) {
+      var entetes = {};
+      if (ctx.jeton) entetes['x-nuvio-token'] = ctx.jeton;
+      var rq = Http.get({ host: '127.0.0.1', port: 8880, path: chemin, headers: entetes }, function (rp) {
         var t = '';
         rp.on('data', function (c) { t += c; });
         rp.on('end', function () { try { rend(JSON.parse(t)); } catch (e) { rend(null); } });

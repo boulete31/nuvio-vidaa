@@ -44,6 +44,25 @@
  * /APPS/nuvio-app et les charge avec les modules qu'il possede deja. Apres un
  * demarrage, la porte est relue depuis le disque : la 3D survit aux reboots
  * sans que le service contienne un seul require() de fichier.
+ *
+ * v13 : durcissement. Toute requete doit viser un Host de boucle locale
+ * (127.0.0.1, localhost ou [::1], port du service) et, si elle porte un Origin
+ * ou Sec-Fetch-Site, rester de meme origine (http://127.0.0.1:<port> ou
+ * http://localhost:<port>). Plus d'Access-Control-Allow-Origin: *. Les routes
+ * privees (exploration, depot /4d, assemblage /cat, /mkdir, relais 3D/DLNA,
+ * redemarrage) exigent le jeton de session (en-tete X-Nuvio-Token), lu dans
+ * l'environnement NUVIO_SVC_TOKEN, sinon dans ROOT/.svc-token (genere au
+ * premier demarrage, 0600) ; GET /svc/token ne le rend qu'a une requete de
+ * meme origine. Les routes utiles a l'application (statiques, /ping, /range,
+ * /3d/media, /3d/plugins/*, /3d/soustitres) restent accessibles sans jeton,
+ * mais seulement de la meme origine. Les fichiers caches (segment commencant
+ * par un point) ne sont jamais servis ni lus par les routes de fichiers.
+ * /range refuse aussi les adresses IPv6 locales, link-local, multicast et les
+ * plages IPv4 non publiques.
+ *
+ * v14 : /3d/film rejoint les routes de l'application sans jeton (le bouton 3D
+ * de Nuvio l'appelle directement depuis la page 127.0.0.1:8880) ; il reste
+ * soumis au controle d'origine et a la confirmation c=nuvio de la porte.
  */
 
 // --- porte d'import /4d (v12) ----------------------------------------------
@@ -69,7 +88,8 @@ function preparerPorte(corps, demarrer) {
       http: Http, https: Https, fs: Fs, os: Os, dgram: Dgram, path: Path,
       url: require('url'), nuvio3d: mod3d,
       enfant: require('child_process'), exec: process.execPath
-    }
+    },
+    jeton: SVC_TOKEN
   });
   if (!porte || typeof porte.repond !== 'function') throw new Error('porte invalide');
   PORTE_4D = porte;
@@ -81,21 +101,24 @@ var EE = null;
 try { EE = require('node:events').EventEmitter; } catch (e) {
   try { EE = require('events').EventEmitter; } catch (e2) { EE = null; }
 }
-var Http = null, Https = null, Fs = null, Path = null, Os = null, Dgram = null;
+var Http = null, Https = null, Fs = null, Path = null, Os = null, Dgram = null, Crypto = null;
 try { Http = require('http'); } catch (e) {}
 try { Https = require('https'); } catch (e) {}
 try { Fs = require('fs'); } catch (e) {}
 try { Path = require('path'); } catch (e) {}
 try { Os = require('os'); } catch (e) {}
 try { Dgram = require('dgram'); } catch (e) {}
+try { Crypto = require('crypto'); } catch (e) {}
 
 var SERVICE_ID = 'nuvio-svc';
-var SERVICE_VERSION = 12;
-var SERVICE_BUILD = 'nuvio-svc-12';
+var SERVICE_VERSION = 14;
+var SERVICE_BUILD = 'nuvio-svc-14';
 var PORT = 8880;
 var HOST = '127.0.0.1';
 var ROOT = '/APPS/nuvio-app';
 var PREFIX = '/app/nuvio/';
+var TOKEN_FILE = ROOT + '/.svc-token';
+var SVC_TOKEN = '';
 
 // Porte chargee (3D + relais DLNA). Vide = service nu.
 var PORTE_4D = null;
@@ -112,7 +135,8 @@ function chargePorte() {
     var fabrique = require(ROOT + '/b4d.js');
     var porte = fabrique({
       modules: { http: Http, https: Https, fs: Fs, os: Os, dgram: Dgram, url: require('url'), path: Path,
-        nuvio3d: mod3d, enfant: require('child_process'), exec: process.execPath }
+        nuvio3d: mod3d, enfant: require('child_process'), exec: process.execPath },
+      jeton: SVC_TOKEN
     });
     if (porte && typeof porte.repond === 'function') PORTE_4D = porte;
     else PORTE_ERR = 'porte invalide';
@@ -154,13 +178,82 @@ function uid() {
   catch (e) { return -1; }
 }
 
+// --- v13 : durcissement (Host, Origin, jeton de session) -------------------
+function originesOk() {
+  return ['http://127.0.0.1:' + PORT, 'http://localhost:' + PORT];
+}
+function hoteOk(req) {
+  var h = String((req.headers && req.headers.host) || '').toLowerCase().trim();
+  return h === '127.0.0.1:' + PORT || h === 'localhost:' + PORT || h === '[::1]:' + PORT;
+}
+function origineOk(req) {
+  var o = String((req.headers && req.headers.origin) || '').toLowerCase().trim();
+  if (!o) return true;
+  return originesOk().indexOf(o) >= 0;
+}
+function siteOk(req) {
+  var s = String((req.headers && req.headers['sec-fetch-site']) || '').toLowerCase().trim();
+  return !s || s === 'same-origin' || s === 'none';
+}
+function jetonDe(req) {
+  var h = req.headers && (req.headers['x-nuvio-token'] || req.headers['x-svc-token']);
+  if (h) return String(h).trim();
+  var m = /[?&]tok=([^&]*)/.exec(String(req.url || ''));
+  if (!m) return '';
+  try { return decodeURIComponent(m[1]); } catch (e) { return ''; }
+}
+function jetonOk(req) {
+  if (!SVC_TOKEN) return false;
+  var donne = jetonDe(req);
+  if (!donne) return false;
+  var a = Buffer.from(donne), b = Buffer.from(SVC_TOKEN);
+  if (a.length !== b.length) return false;
+  try {
+    if (Crypto && Crypto.timingSafeEqual) return Crypto.timingSafeEqual(a, b);
+    return donne === SVC_TOKEN;
+  } catch (e) { return false; }
+}
+function chargeJeton() {
+  if (SVC_TOKEN) return SVC_TOKEN;
+  var env = String((process.env && process.env.NUVIO_SVC_TOKEN) || '').trim();
+  if (/^[A-Za-z0-9_.-]{16,128}$/.test(env)) { SVC_TOKEN = env; return SVC_TOKEN; }
+  try {
+    if (Fs) {
+      var lu = String(Fs.readFileSync(TOKEN_FILE, 'utf8')).trim();
+      if (/^[A-Za-z0-9_-]{16,128}$/.test(lu)) { SVC_TOKEN = lu; return SVC_TOKEN; }
+    }
+  } catch (e) {}
+  var t = '';
+  try { if (Crypto) t = Crypto.randomBytes(24).toString('hex'); } catch (e) { t = ''; }
+  if (!t) t = (String(Date.now()) + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2)).replace(/[^A-Za-z0-9]/g, '').slice(0, 48);
+  SVC_TOKEN = t;
+  try {
+    if (Fs) {
+      Fs.writeFileSync(TOKEN_FILE, t + '\n', { mode: 384 });
+      try { Fs.chmodSync(TOKEN_FILE, 384); } catch (e) {}
+    }
+  } catch (e) {}
+  log({ stage: 'token', r: 'cree' });
+  return SVC_TOKEN;
+}
+// Routes utiles a l'application Nuvio, sans jeton mais de meme origine seulement.
+function routePublique(u) {
+  if (u === '/ping' || u === '/' || u === '') return true;
+  if (u === '/range') return true;
+  if (u === '/3d/media') return true;
+  if (u === '/3d/film') return true;
+  if (u.indexOf('/3d/plugins/') === 0) return true;
+  if (u === '/3d/soustitres') return true;
+  if (u.indexOf(PREFIX) === 0) return true;
+  return false;
+}
+
 function json(res, code, value) {
   var body = JSON.stringify(value);
   res.writeHead(code, {
     'Content-Type': 'application/json; charset=utf-8',
     'Content-Length': Buffer.byteLength(body),
-    'Cache-Control': 'no-store',
-    'Access-Control-Allow-Origin': '*'
+    'Cache-Control': 'no-store'
   });
   res.end(body);
 }
@@ -188,6 +281,10 @@ function fichier(rel) {
   if (!Fs || !Path) return null;
   var propre = String(rel || '').replace(/\\/g, '/');
   if (propre.indexOf('\0') >= 0) return null;
+  var morceaux = propre.split('/');
+  for (var i = 0; i < morceaux.length; i++) {
+    if (morceaux[i].charAt(0) === '.') return null;
+  }
   var plein = Path.join(ROOT, propre);
   var racine = Path.resolve(ROOT) + '/';
   var cible = Path.resolve(plein);
@@ -215,8 +312,7 @@ function sertFichier(req, res, rel) {
     res.writeHead(200, {
       'Content-Type': type,
       'Content-Length': st.size,
-      'Cache-Control': (ext === '.html' || ext === '.htm') ? 'no-store' : 'no-cache',
-      'Access-Control-Allow-Origin': '*'
+      'Cache-Control': (ext === '.html' || ext === '.htm') ? 'no-store' : 'no-cache'
     });
     if (req.method === 'HEAD') { res.end(); return; }
     Fs.createReadStream(cible).on('error', function () {
@@ -231,9 +327,31 @@ function sertFichier(req, res, rel) {
 // ne relaie que des plages bornées vers des hôtes https publics connus.
 function hoteInterdit(hostname) {
   var h = String(hostname || '').toLowerCase();
-  if (!h || h === 'localhost' || h === '::1' || h === '127.0.0.1') return true;
-  if (/^(10\.|127\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(h)) return true;
+  if (h.charAt(0) === '[' && h.charAt(h.length - 1) === ']') h = h.slice(1, -1);
+  if (!h) return true;
+  if (h === 'localhost' || h.slice(-10) === '.localhost') return true;
+  if (h.indexOf(':') >= 0) {
+    // IPv6 : n'accepter que l'unicast global (2000::/3) ; refuse boucle
+    // locale, non specifie, mapped IPv4, lien local, unique local, multicast.
+    return !/^[23][0-9a-f]{0,3}:/i.test(h);
+  }
   if (h.indexOf('.') < 0) return true;
+  if (/\.(local|internal|lan|home\.arpa|localdomain)$/i.test(h)) return true;
+  var m = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (m) {
+    var a = +m[1], b = +m[2], c = +m[3], d = +m[4];
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+    if (a === 198 && (b === 18 || b === 19 || b === 51)) return true;
+    if (a === 203 && b === 0 && c === 113) return true;
+    if (a >= 224) return true;
+    return false;
+  }
   return false;
 }
 
@@ -282,7 +400,6 @@ function proxyPlage(req, res) {
         var entetes = {
           'Content-Type': rep.headers['content-type'] || 'application/octet-stream',
           'Accept-Ranges': 'bytes',
-          'Access-Control-Allow-Origin': '*',
           'Cache-Control': 'no-store'
         };
         if (rep.headers['content-range']) entetes['Content-Range'] = rep.headers['content-range'];
@@ -999,6 +1116,21 @@ function traite(req, res) {
   var u = String(req.url || '/');
   var q = u.indexOf('?');
   if (q >= 0) u = u.slice(0, q);
+  // v13 : controle Host puis Origin / Sec-Fetch-Site sur toutes les routes.
+  if (!hoteOk(req)) { json(res, 403, { ok: false, error: 'hote refuse' }); return; }
+  if (!origineOk(req) || !siteOk(req)) { json(res, 403, { ok: false, error: 'origine refusee' }); return; }
+  if (u === '/svc/token') {
+    var siteT = String((req.headers && req.headers['sec-fetch-site']) || '').toLowerCase().trim();
+    if (siteT !== 'same-origin') { json(res, 403, { ok: false, error: 'origine refusee' }); return; }
+    if (req.method !== 'GET' && req.method !== 'HEAD') { json(res, 405, { ok: false, error: 'methode refusee' }); return; }
+    json(res, 200, { ok: true, token: SVC_TOKEN });
+    return;
+  }
+  if (!routePublique(u) && !jetonOk(req)) {
+    log({ stage: 'auth', r: 'refus', u: u.slice(0, 80) });
+    json(res, 401, { ok: false, error: 'jeton requis' });
+    return;
+  }
   if (u === '/4d' && !(req.method === 'POST' && param(req, 'c', '') === 'nuvio')) {
     // v11 : porte d'import. Extraite en fichiers separes parce que le
     // gestionnaire d'applis VIDAA resout require() depuis /APPS, et non depuis
@@ -1254,8 +1386,7 @@ function traite(req, res) {
     res.writeHead(302, {
       'Location': cible2,
       'Content-Length': 0,
-      'Cache-Control': 'no-store',
-      'Access-Control-Allow-Origin': '*'
+      'Cache-Control': 'no-store'
     });
     res.end();
     log({ stage: 'go', from: sous || '.', to: cible2 });
@@ -1296,6 +1427,7 @@ NuvioSvc.prototype.start = function () {
   }
   try {
     if (Fs && Path) { try { Fs.mkdirSync(ROOT, { recursive: true }); } catch (e) {} }
+    chargeJeton();
     this.serveur = Http.createServer(function (req, res) {
       try { traite(req, res); }
       catch (e) { try { texte(res, 500, 'erreur: ' + (e && e.message)); } catch (e2) {} }
