@@ -37,3 +37,7 @@ Security note: this service is an early version. It binds to `127.0.0.1` only, b
 - Nuvio runs from TV disk after a full power cycle with the computer and phone off, as long as the TV keeps an active network link. The stock launcher refuses all tiles when the network link is down completely.
 - Embedded subtitle extraction (SRT and PGS) and the local Range proxy were validated on this TV. P2P playback is disabled in the VIDAA layer.
 - Browser test and full stock-device report: https://github.com/NuvioMedia/NuvioTVSmart/issues/2339
+
+## License
+
+The original code in this repository is licensed under GPL-3.0, the same license as NuvioTVSmart. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for third-party components and credits.

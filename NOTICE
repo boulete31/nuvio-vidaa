@@ -1,0 +1,35 @@
+Nuvio VIDAA layer and local service
+====================================
+
+Maintained by boulete31 (https://github.com/boulete31).
+
+License
+-------
+
+The original contributions in this repository (layer/layer-vidaa-1.8.3.patch
+and service/nuvio-svc.js, service/nuvio3d.js, service/porte-4d.js) are
+licensed under the GNU General Public License v3.0 (see LICENSE), the same
+license as NuvioTVSmart (https://github.com/NuvioMedia/NuvioTVSmart).
+
+The layer patch is meant to apply on top of NuvioTVSmart, which is GPL-3.0.
+
+Third-party components
+----------------------
+
+- service/nuvio-svc.js contains DLNA/UPnP SCPD description strings copied
+  verbatim from MiniDLNA (https://sourceforge.net/projects/minidlna/),
+  GPL-2.0. This DLNA relay is optional and outside Nuvio's scope: it is used
+  only by a 3D button to hand a movie to the TV's external 3D player, since
+  Nuvio does not handle 3D side-by-side playback itself. It can be left out
+  entirely when reusing the layer.
+
+- bitmapSubtitles.js is part of NuvioTVSmart (GPL-3.0). It is not
+  redistributed here: the service only runs the copy already present in the
+  NuvioTVSmart build.
+
+Credits
+-------
+
+The VIDAA port was started by derpwinnie and Empi9245; thanks to loggie86 for
+the first tests on real Hisense hardware. Nothing of theirs is relicensed in
+this repository.
